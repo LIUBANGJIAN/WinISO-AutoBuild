@@ -25,3 +25,4 @@ jobs:
       master_repo: ${{ github.repository }}
       patch_script: script_17763_x64.meta4
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
+      min_build: '17763.9488'

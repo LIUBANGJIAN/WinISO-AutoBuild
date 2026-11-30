@@ -25,3 +25,4 @@ jobs:
       master_repo: ${{ github.repository }}
       patch_script: script_26100_x64.meta4
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
+      min_build: '26300.10075'
