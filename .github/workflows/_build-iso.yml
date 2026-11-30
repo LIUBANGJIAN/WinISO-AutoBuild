@@ -34,6 +34,11 @@ on:
         description: 对应补丁清单，如 script_19041_x64.meta4
         required: true
         type: string
+      scripts_source:
+        description: 补丁脚本来源：vendored（本仓库内置）或 upstream（临时克隆上游）
+        required: false
+        type: string
+        default: vendored
       master_repo:
         description: 母盘首选来源仓库（本仓库已镜像母盘时传 github.repository）
         required: false
@@ -78,25 +83,42 @@ jobs:
           "BJ_TIME=$($now.ToString('yyyy-MM-dd HH:mm:ss'))" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "BJ_DATE=$($now.ToString('yyyy-MM-dd'))"     | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: 3. 拉取补丁脚本并计算清单指纹
+      - name: 3. 准备补丁脚本并计算清单指纹
         shell: pwsh
         run: |
-          $scripts = Join-Path (Get-Item ..).FullName 'Win_ISO_Patching_Scripts'
-          git clone --depth 1 https://github.com/adavak/Win_ISO_Patching_Scripts.git $scripts
-          if ($LASTEXITCODE -ne 0) { throw '克隆 Win_ISO_Patching_Scripts 失败' }
-
           $metaName = '${{ inputs.patch_script }}'
+          $scripts  = Join-Path $env:RUNNER_TEMP 'w10ui'
+          $vendor   = Join-Path $env:GITHUB_WORKSPACE 'vendor/w10ui'
+          $source   = '${{ inputs.scripts_source }}'
+
+          # 默认使用本仓库内置的脚本集（vendor/w10ui），构建过程不依赖任何外部仓库。
+          # scripts_source=upstream 时才去克隆上游，用于在同步前先行验证新版脚本。
+          if ($source -eq 'upstream' -or -not (Test-Path (Join-Path $vendor 'W10UI.cmd'))) {
+            if ($source -ne 'upstream') { Write-Host '::warning::内置脚本集缺失，回退克隆上游' }
+            Write-Host '脚本来源: 上游 adavak/Win_ISO_Patching_Scripts'
+            git clone --depth 1 https://github.com/adavak/Win_ISO_Patching_Scripts.git $scripts
+            if ($LASTEXITCODE -ne 0) { $LASTEXITCODE = 0; throw '克隆 Win_ISO_Patching_Scripts 失败' }
+            $source = 'upstream'
+          } else {
+            Write-Host '脚本来源: 本仓库内置 vendor/w10ui'
+            New-Item -ItemType Directory -Force -Path $scripts | Out-Null
+            Copy-Item -Path (Join-Path $vendor '*') -Destination $scripts -Recurse -Force
+          }
+
+          $pin = Join-Path $env:GITHUB_WORKSPACE 'vendor/UPSTREAM.md'
+          if (Test-Path $pin) { Get-Content $pin | Where-Object { $_ -match '^- ' } | ForEach-Object { Write-Host "  $_" } }
+
           $meta = Join-Path (Join-Path $scripts 'Scripts') $metaName
           if (-not (Test-Path $meta)) { throw "未找到补丁清单: $meta" }
 
           $hash = (Get-FileHash $meta -Algorithm SHA256).Hash.ToLower()
-          "SCRIPTS_DIR=$scripts" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "SCRIPTS_DIR=$scripts"    | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "SCRIPTS_SOURCE=$source"  | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-          # 使用上游 W10UI（不再用 mycmd 覆盖，避免旧脚本处理不了新补丁）
           $uiv = (Select-String -Path (Join-Path $scripts 'W10UI.cmd') -Pattern '^@set uiv=v?([0-9.]+)').Matches.Groups[1].Value
-          if (-not $uiv) { throw '无法读取上游 W10UI 版本号' }
+          if (-not $uiv) { throw '无法读取 W10UI 版本号' }
           $uivNum = [version]($uiv -replace '[^0-9.].*$','')
-          Write-Host "上游 W10UI 版本: $uiv"
+          Write-Host "W10UI 版本: $uiv"
           if ($uivNum -lt [version]'10.62') { throw "W10UI 版本过低 ($uiv)，可能无法集成当前补丁" }
 
           # 指纹拆成两段：清单指纹（决定有没有新补丁）+ 脚本版本（决定集成程序有没有改进）。
@@ -341,7 +363,7 @@ jobs:
             "- **版本号（镜像实测）**：Build $ver"
             "- **版本来源**：$($env:VER_SOURCE)"
             "- **补丁清单指纹**：``$($env:PATCH_FP)``"
-            "- **上游集成脚本**：W10UI v$($env:SCRIPT_VER)"
+            "- **集成脚本**：W10UI v$($env:SCRIPT_VER)（来源：$($env:SCRIPTS_SOURCE)）"
             "- **流水线**：${{ github.server_url }}/$repo/actions/runs/${{ github.run_id }}"
             ''
             "<!-- BUILD=${ver} -->"

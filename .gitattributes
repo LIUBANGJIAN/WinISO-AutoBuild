@@ -1,0 +1,7 @@
+# 内置脚本集按原样保存，禁止任何行尾转换：
+# .cmd 是 CRLF 批处理，被转成 LF 后 cmd.exe 解析 goto/标签会出错。
+vendor/w10ui/** -text
+
+# 工作流与文档统一 LF
+*.yml   text eol=lf
+*.md    text eol=lf

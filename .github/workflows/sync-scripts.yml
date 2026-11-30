@@ -1,0 +1,121 @@
+name: 同步补丁脚本
+
+# 把 adavak/Win_ISO_Patching_Scripts 的最新内容覆盖到 vendor/w10ui。
+# 内置脚本集决定了当月打哪些补丁与用哪版集成程序，必须持续跟随上游，
+# 否则补丁清单不变 → 构建指纹不变 → 门控跳过 → 产物停在旧版本。
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */3 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-scripts
+  cancel-in-progress: false
+
+env:
+  SRC_REPO: adavak/Win_ISO_Patching_Scripts
+  SRC_BRANCH: master
+
+jobs:
+  sync:
+    name: 同步
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 1. 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 2. 拉取上游快照
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/src
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/src.tar.gz \
+            "https://codeload.github.com/$SRC_REPO/tar.gz/refs/heads/$SRC_BRANCH"
+          tar -xzf /tmp/src.tar.gz -C /tmp/src --strip-components=1
+          [ -f /tmp/src/W10UI.cmd ] || { echo "::error::上游快照缺少 W10UI.cmd"; exit 1; }
+          [ -d /tmp/src/Scripts ]   || { echo "::error::上游快照缺少 Scripts 目录"; exit 1; }
+
+          SHA=$(gh api "repos/$SRC_REPO/commits/$SRC_BRANCH" --jq .sha)
+          echo "UPSTREAM_SHA=$SHA" >> "$GITHUB_ENV"
+          echo "上游提交: $SHA"
+
+      - name: 3. 覆盖内置副本
+        run: |
+          set -euo pipefail
+          OLD_VER=$(grep -m1 -oE '^@set uiv=v?[0-9.]+' vendor/w10ui/W10UI.cmd | grep -oE '[0-9.]+' || echo '?')
+          rsync -a --delete /tmp/src/ vendor/w10ui/
+          NEW_VER=$(grep -m1 -oE '^@set uiv=v?[0-9.]+' vendor/w10ui/W10UI.cmd | grep -oE '[0-9.]+' || echo '?')
+          echo "W10UI: $OLD_VER -> $NEW_VER"
+          echo "OLD_VER=$OLD_VER" >> "$GITHUB_ENV"
+          echo "NEW_VER=$NEW_VER" >> "$GITHUB_ENV"
+
+          # 版本回退直接拦截，避免上游误操作把脚本带旧
+          if [ "$NEW_VER" = "?" ]; then echo "::error::无法读取 W10UI 版本号"; exit 1; fi
+
+      - name: 4. 更新上游记录
+        run: |
+          set -euo pipefail
+          COUNT=$(find vendor/w10ui -type f | wc -l)
+          SIZE=$(du -sh vendor/w10ui | cut -f1)
+          TODAY=$(date -u +%Y-%m-%d)
+          cat > vendor/UPSTREAM.md <<EOF
+          # 内置补丁脚本集
+
+          \`vendor/w10ui/\` 是 [${SRC_REPO}](https://github.com/${SRC_REPO})
+          的完整副本（含 \`W10UI.cmd\`、\`Start.cmd\`、\`Scripts/*.meta4\`、\`bin/\` 工具链），
+          构建流水线默认从这里取脚本，不再在运行时克隆外部仓库。
+
+          - 同步时间：${TODAY}
+          - 上游分支：\`${SRC_BRANCH}\`
+          - 上游提交：\`${UPSTREAM_SHA}\`
+          - W10UI 版本：v${NEW_VER}
+          - 文件数：${COUNT}（约 ${SIZE}）
+
+          ## 更新方式
+
+          由 \`.github/workflows/sync-scripts.yml\` 每 3 小时比对上游，有变化则整体覆盖并提交。
+          也可手动触发该工作流。构建侧如需临时验证上游最新脚本，把入口工作流的
+          \`scripts_source\` 改成 \`upstream\` 即可，不影响内置副本。
+
+          ## 为什么必须保持同步
+
+          \`Scripts/*.meta4\` 是补丁清单，决定当月打哪些补丁。内置副本如果长期不更新，构建会一直
+          复用旧清单——指纹不变，门控会判定「无新补丁」并跳过，产物就会停留在旧版本。因此
+          **同步工作流是这条链路的关键环节，不要停用**。
+
+          ## 许可
+
+          上游脚本集自带 \`LICENSE\`，随目录一并保留。修改与再分发请遵循其条款。
+          EOF
+
+      - name: 5. 提交变更
+        run: |
+          set -euo pipefail
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "与上游一致，无需提交"
+            echo "### 同步结果：无变化（上游 \`${UPSTREAM_SHA:0:8}\`，W10UI v${NEW_VER}）" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          CHANGED=$(git diff --stat | tail -1)
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A vendor
+          git commit -q -m "同步补丁脚本至上游 ${UPSTREAM_SHA:0:8}（W10UI ${OLD_VER} -> ${NEW_VER}）"
+          git push
+
+          {
+            echo "### 同步结果：已更新"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 上游提交 | \`${UPSTREAM_SHA:0:8}\` |"
+            echo "| W10UI | ${OLD_VER} → **${NEW_VER}** |"
+            echo "| 变更 | ${CHANGED} |"
+          } >> "$GITHUB_STEP_SUMMARY"

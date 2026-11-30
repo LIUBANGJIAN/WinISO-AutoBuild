@@ -5,11 +5,19 @@
 
 **版本号不写死**：每次构建完成后，从集成后的镜像元数据中读取真实 build 号，用于产物命名、tag 与发布标题。
 
+**构建自持**：母盘与补丁脚本均已内置/镜像到本仓库，构建时不再依赖任何外部仓库。
+
+| 依赖 | 存放位置 | 获取方式 |
+| :--- | :--- | :--- |
+| 母盘 ISO（5 个系统，15 分卷） | 本仓库 Release `Windows10ISO` / `Windows11ISO` | `mirror-masters.yml` 从上游转存 |
+| 补丁脚本与清单（54 文件，26 MB） | `vendor/w10ui/` | `sync-scripts.yml` 每 3 小时同步上游 |
+| 微软补丁包本体 | 微软官方 CDN | 唯一无法自行镜像的外部依赖 |
+
 ## 地址
 
 1. 本仓库：https://github.com/LIUBANGJIAN/WinISO-AutoBuild
-2. 补丁脚本：https://github.com/adavak/Win_ISO_Patching_Scripts
-3. 上游（母盘镜像、原始流水线）：https://github.com/yuanpeirong/UpdateWinISO
+2. 补丁脚本（已内置，仅作来源标注）：https://github.com/adavak/Win_ISO_Patching_Scripts
+3. 上游（母盘原始来源、原始流水线）：https://github.com/yuanpeirong/UpdateWinISO
 4. 许可证：GPL-3.0（保留原版权声明，修改部分见提交历史）
 
 ## 构建平台
@@ -25,9 +33,9 @@
 
 ## 版本号从哪里来
 
-1. 克隆上游补丁脚本，计算当月补丁清单（`.meta4`）的 SHA-256 指纹；
+1. 从本仓库内置的 `vendor/w10ui/Scripts/` 读取当月补丁清单（`.meta4`），计算 SHA-256 指纹；
 2. 若指纹与上次发布一致 → 直接跳过（不重复消耗构建资源）；
-3. 下载母盘 → `Start.cmd` 按镜像 build/arch 自动选清单并下载当月补丁 → `W10UI` 集成；
+3. 从本仓库 Release 下载母盘 → `Start.cmd` 按镜像 build/arch 自动选清单并下载当月补丁 → `W10UI` 集成；
 4. 对产物 `ISO\sources\install.wim`（或 `.esd`）执行 `dism /Get-WimInfo`，读取
    `Version` + `ServicePack Build`，拼成 `19044.7850` 这样的真实版本号；
 5. 版本号写入文件名、Release 标题与正文，同时埋入 `<!-- BUILD=… -->` 供下次比对。
