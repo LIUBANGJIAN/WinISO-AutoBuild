@@ -85,7 +85,6 @@ jobs:
           if (-not (Test-Path $meta)) { throw "未找到补丁清单: $meta" }
 
           $hash = (Get-FileHash $meta -Algorithm SHA256).Hash.ToLower()
-          "PATCH_FP=$hash"       | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "SCRIPTS_DIR=$scripts" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
           # 使用上游 W10UI（不再用 mycmd 覆盖，避免旧脚本处理不了新补丁）
@@ -94,6 +93,11 @@ jobs:
           $uivNum = [version]($uiv -replace '[^0-9.].*$','')
           Write-Host "上游 W10UI 版本: $uiv"
           if ($uivNum -lt [version]'10.62') { throw "W10UI 版本过低 ($uiv)，可能无法集成当前补丁" }
+
+          # 指纹拆成两段：清单指纹（决定有没有新补丁）+ 脚本版本（决定集成程序有没有改进）。
+          # 只看清单会漏掉「上游修了 W10UI 但补丁清单没变」的情况，仍会停在旧脚本上。
+          "PATCH_FP=$hash"  | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "SCRIPT_VER=$uiv" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
           # 打印本月将集成的补丁清单，便于日志核对
           $kbs = [regex]::Matches((Get-Content $meta -Raw), 'file name="([^"]*?kb\d{6,8}[^"]*?)"') |
@@ -111,6 +115,7 @@ jobs:
           $skipWanted = ('${{ inputs.skip_if_unchanged }}' -eq 'true')
           $prevFp = ''
           $prevBuild = ''
+          $prevVer = ''
 
           $raw = gh release view $env:TARGET_TAG --json body,name 2>$null
           $ghExit = $LASTEXITCODE
@@ -119,17 +124,24 @@ jobs:
             $rel = $raw | ConvertFrom-Json
             if ($rel.body -match 'BUILD=([0-9][0-9.]*)')       { $prevBuild = $Matches[1].TrimEnd('.') }
             if ($rel.body -match 'PATCH_FP=([0-9a-fA-F]{64})') { $prevFp    = $Matches[1].ToLower() }
+            if ($rel.body -match 'SCRIPT_VER=([0-9][0-9.]*)')  { $prevVer   = $Matches[1].TrimEnd('.') }
           }
           "PREV_BUILD=$prevBuild" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
           $skip = $false
-          if ($skipWanted -and $prevFp -ne '' -and $prevFp -eq $env:PATCH_FP) { $skip = $true }
+          if ($skipWanted -and $prevFp -ne '' -and $prevFp -eq $env:PATCH_FP) {
+            # 旧发布正文里没有 SCRIPT_VER，视为不阻塞，避免升级流水线后强制全量重建一次
+            if ($prevVer -eq '' -or $prevVer -eq $env:SCRIPT_VER) { $skip = $true }
+          }
 
-          $prevText = if ($prevBuild) { $prevBuild } else { '（无）' }
-          $fpText   = if ($prevFp)    { $prevFp }    else { '（无）' }
+          $prevText   = if ($prevBuild) { $prevBuild } else { '（无）' }
+          $fpText     = if ($prevFp)    { $prevFp }    else { '（无）' }
+          $prevVerTxt = if ($prevVer)   { $prevVer }   else { '（无）' }
           Write-Host "上次发布版本: $prevText"
           Write-Host "上次清单指纹: $fpText"
           Write-Host "本次清单指纹: $env:PATCH_FP"
+          Write-Host "上次脚本版本: $prevVerTxt"
+          Write-Host "本次脚本版本: $env:SCRIPT_VER"
           Write-Host "是否跳过构建: $skip"
 
           "skip=$($skip.ToString().ToLower())" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -304,10 +316,12 @@ jobs:
             "- **版本号（镜像实测）**：Build $ver"
             "- **版本来源**：$($env:VER_SOURCE)"
             "- **补丁清单指纹**：``$($env:PATCH_FP)``"
+            "- **上游集成脚本**：W10UI v$($env:SCRIPT_VER)"
             "- **流水线**：${{ github.server_url }}/$repo/actions/runs/${{ github.run_id }}"
             ''
             "<!-- BUILD=${ver} -->"
             "<!-- PATCH_FP=$($env:PATCH_FP) -->"
+            "<!-- SCRIPT_VER=$($env:SCRIPT_VER) -->"
             ''
             '#### 下载加速（gh-proxy）'
             '| 文件名 | 下载链接 |'
