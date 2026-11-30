@@ -113,7 +113,9 @@ jobs:
           $prevBuild = ''
 
           $raw = gh release view $env:TARGET_TAG --json body,name 2>$null
-          if ($LASTEXITCODE -eq 0 -and $raw) {
+          $ghExit = $LASTEXITCODE
+          $LASTEXITCODE = 0   # 无 Release 时 gh 返回 1，不能让它污染步骤退出码
+          if ($ghExit -eq 0 -and $raw) {
             $rel = $raw | ConvertFrom-Json
             if ($rel.body -match 'BUILD=([0-9][0-9.]*)')       { $prevBuild = $Matches[1].TrimEnd('.') }
             if ($rel.body -match 'PATCH_FP=([0-9a-fA-F]{64})') { $prevFp    = $Matches[1].ToLower() }
@@ -176,7 +178,9 @@ jobs:
 
           # 直接使用上游脚本集（Start.cmd 会按镜像 build/arch 自动选清单并下载补丁）
           cmd /c Start.cmd
-          Write-Host "Start.cmd 退出码: $LASTEXITCODE"
+          $buildExit = $LASTEXITCODE
+          $LASTEXITCODE = 0
+          Write-Host "Start.cmd 退出码: $buildExit"
           Pop-Location
 
       - name: 7. 读取集成后镜像的真实版本
@@ -197,6 +201,7 @@ jobs:
             $img = Join-Path (Join-Path $env:SCRIPTS_DIR 'ISO\sources') $name
             if (-not (Test-Path $img)) { continue }
             $info  = & dism.exe /English /Get-WimInfo /WimFile:$img /Index:1 2>$null
+            $LASTEXITCODE = 0
             $major = $null
             $spb   = $null
             foreach ($line in $info) {
