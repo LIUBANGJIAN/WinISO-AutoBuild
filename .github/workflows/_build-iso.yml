@@ -69,6 +69,9 @@ jobs:
       FILE_PREFIX: ${{ inputs.file_prefix }}
       TARGET_TAG: ${{ inputs.target_tag }}
       MASTER_ISO: ${{ inputs.master_iso }}
+      # gh CLI 在 Actions 中不会自动读取 GITHUB_TOKEN，缺这个变量时所有 gh 调用
+      # 都会以 "set the GH_TOKEN environment variable" 退出 1。
+      GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: 1. 检出代码
@@ -391,11 +394,18 @@ jobs:
           $repo = '${{ github.repository }}'
           $tag  = $env:TARGET_TAG
 
-          gh api "repos/$repo/git/ref/tags/$tag" 2>$null | Out-Null
+          # 本步只做「提示」，绝不因 tag 状态让整轮 80 分钟的构建付之东流：
+          # 发布步骤本身会在 tag 缺失时尝试创建，真失败会在发布步骤暴露。
+          $repo = '${{ github.repository }}'
+          $tag  = $env:TARGET_TAG
+
+          $ref = gh api "repos/$repo/git/ref/tags/$tag" 2>$null
           $code = $LASTEXITCODE
           $LASTEXITCODE = 0
+
           if ($code -eq 0) {
-            Write-Host "滚动 tag 已存在: $tag（保持不动）"
+            $sha = ($ref | ConvertFrom-Json).object.sha
+            Write-Host "滚动 tag 已存在: $tag -> $($sha.Substring(0,7))（保持不动，作为固定下载锚点）"
           } else {
             Write-Host "::warning::滚动 tag $tag 不存在，尝试创建"
             @{ ref = "refs/tags/$tag"; sha = $env:GITHUB_SHA } | ConvertTo-Json -Compress |
@@ -403,7 +413,9 @@ jobs:
             gh api -X POST "repos/$repo/git/refs" --input tag.json 2>&1 | Write-Host
             $c2 = $LASTEXITCODE
             $LASTEXITCODE = 0
-            if ($c2 -ne 0) { throw "无法创建滚动 tag $tag，请手工创建后重跑（GITHUB_TOKEN 无 workflows 权限）" }
+            if ($c2 -ne 0) {
+              Write-Host "::warning::无法创建滚动 tag $tag（GITHUB_TOKEN 无 workflows 权限），改由发布步骤尝试"
+            }
           }
 
       - name: 12. 发布
