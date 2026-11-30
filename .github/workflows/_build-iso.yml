@@ -1,0 +1,326 @@
+name: _build-iso
+
+# 可复用构建流水线：版本号一律由「集成后的镜像」实测 build 号推导，绝不写死。
+# 调用方只需传平台参数，见 Windows10_LTSC2021_amd64.yml 等 4 个入口文件。
+
+on:
+  workflow_call:
+    inputs:
+      label:
+        description: 显示名称，如 LTSC 2021
+        required: true
+        type: string
+      file_prefix:
+        description: 产物文件名前缀，如 Windows10_LTSC2021_amd64
+        required: true
+        type: string
+      target_tag:
+        description: 滚动发布 tag，如 Windows10_LTSC_2021_Builds
+        required: true
+        type: string
+      master_iso:
+        description: 母盘 ISO 文件名（不含 .7z.001）
+        required: true
+        type: string
+      master_release:
+        description: 母盘所在 release tag，如 Windows10ISO
+        required: true
+        type: string
+      master_parts:
+        description: 母盘 7z 分卷数量
+        required: true
+        type: number
+      patch_script:
+        description: 对应补丁清单，如 script_19041_x64.meta4
+        required: true
+        type: string
+      master_repo:
+        description: 母盘来源仓库，默认上游；镜像到自己仓库后改这里即可
+        required: false
+        type: string
+        default: yuanpeirong/UpdateWinISO
+      min_build:
+        description: 允许的最低 build（如 19044.7850），留空不限制
+        required: false
+        type: string
+        default: ''
+      skip_if_unchanged:
+        description: 补丁清单指纹与上次发布一致时跳过构建
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      FILE_PREFIX: ${{ inputs.file_prefix }}
+      TARGET_TAG: ${{ inputs.target_tag }}
+      MASTER_ISO: ${{ inputs.master_iso }}
+
+    steps:
+      - name: 1. 检出代码
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: 2. 记录北京时间
+        shell: pwsh
+        run: |
+          $now = [DateTime]::UtcNow.AddHours(8)
+          "BJ_TIME=$($now.ToString('yyyy-MM-dd HH:mm:ss'))" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "BJ_DATE=$($now.ToString('yyyy-MM-dd'))"     | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 3. 拉取补丁脚本并计算清单指纹
+        shell: pwsh
+        run: |
+          $scripts = Join-Path (Get-Item ..).FullName 'Win_ISO_Patching_Scripts'
+          git clone --depth 1 https://github.com/adavak/Win_ISO_Patching_Scripts.git $scripts
+          if ($LASTEXITCODE -ne 0) { throw '克隆 Win_ISO_Patching_Scripts 失败' }
+
+          $metaName = '${{ inputs.patch_script }}'
+          $meta = Join-Path (Join-Path $scripts 'Scripts') $metaName
+          if (-not (Test-Path $meta)) { throw "未找到补丁清单: $meta" }
+
+          $hash = (Get-FileHash $meta -Algorithm SHA256).Hash.ToLower()
+          "PATCH_FP=$hash"       | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "SCRIPTS_DIR=$scripts" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+          # 使用上游 W10UI（不再用 mycmd 覆盖，避免旧脚本处理不了新补丁）
+          $uiv = (Select-String -Path (Join-Path $scripts 'W10UI.cmd') -Pattern '^@set uiv=v?([0-9.]+)').Matches.Groups[1].Value
+          if (-not $uiv) { throw '无法读取上游 W10UI 版本号' }
+          $uivNum = [version]($uiv -replace '[^0-9.].*$','')
+          Write-Host "上游 W10UI 版本: $uiv"
+          if ($uivNum -lt [version]'10.62') { throw "W10UI 版本过低 ($uiv)，可能无法集成当前补丁" }
+
+          # 打印本月将集成的补丁清单，便于日志核对
+          $kbs = [regex]::Matches((Get-Content $meta -Raw), 'file name="([^"]*?kb\d{6,8}[^"]*?)"') |
+                 ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+          Write-Host "补丁清单指纹: $hash"
+          Write-Host "清单内补丁 ($($kbs.Count) 个):"
+          $kbs | ForEach-Object { Write-Host "  - $_" }
+
+      - name: 4. 判断是否需要重建
+        id: gate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $skipWanted = ('${{ inputs.skip_if_unchanged }}' -eq 'true')
+          $prevFp = ''
+          $prevBuild = ''
+
+          $raw = gh release view $env:TARGET_TAG --json body,name 2>$null
+          if ($LASTEXITCODE -eq 0 -and $raw) {
+            $rel = $raw | ConvertFrom-Json
+            if ($rel.body -match 'BUILD=([0-9][0-9.]*)')       { $prevBuild = $Matches[1].TrimEnd('.') }
+            if ($rel.body -match 'PATCH_FP=([0-9a-fA-F]{64})') { $prevFp    = $Matches[1].ToLower() }
+          }
+          "PREV_BUILD=$prevBuild" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+          $skip = $false
+          if ($skipWanted -and $prevFp -ne '' -and $prevFp -eq $env:PATCH_FP) { $skip = $true }
+
+          $prevText = if ($prevBuild) { $prevBuild } else { '（无）' }
+          $fpText   = if ($prevFp)    { $prevFp }    else { '（无）' }
+          Write-Host "上次发布版本: $prevText"
+          Write-Host "上次清单指纹: $fpText"
+          Write-Host "本次清单指纹: $env:PATCH_FP"
+          Write-Host "是否跳过构建: $skip"
+
+          "skip=$($skip.ToString().ToLower())" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $conclusion = if ($skip) { '补丁清单未变化，跳过构建' } else { '发现新补丁或首次构建，开始构建' }
+          $summary = @(
+            "### ${{ inputs.label }}"
+            "- 补丁清单：``${{ inputs.patch_script }}``"
+            "- 指纹：``$($env:PATCH_FP)``"
+            "- 上次版本：$prevText"
+            "- 结论：$conclusion"
+          ) -join "`n"
+          $summary | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: 5. 下载母盘
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $master = $env:MASTER_ISO
+          $parts  = [int]'${{ inputs.master_parts }}'
+          Push-Location $env:SCRIPTS_DIR
+          for ($i = 1; $i -le $parts; $i++) {
+            $n = '{0:D3}' -f $i
+            $url = "https://github.com/${{ inputs.master_repo }}/releases/download/${{ inputs.master_release }}/${master}.7z.${n}"
+            Write-Host "下载分卷 ${n}/${parts} ..."
+            curl.exe -fL --retry 5 --retry-delay 5 --retry-all-errors -o "${master}.7z.${n}" $url
+            if ($LASTEXITCODE -ne 0) { Pop-Location; throw "分卷下载失败: $url" }
+          }
+          Pop-Location
+
+      - name: 6. 集成补丁
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $master = $env:MASTER_ISO
+          Push-Location $env:SCRIPTS_DIR
+
+          # 目录内必须只剩母盘，避免 Start.cmd 认错 ISO
+          Get-ChildItem -Filter *.iso -ErrorAction SilentlyContinue | Remove-Item -Force
+          7z x "${master}.7z.001" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw '母盘解压失败' }
+          Get-ChildItem -Filter *.7z.* -ErrorAction SilentlyContinue | Remove-Item -Force
+          if (-not (Test-Path $master)) { Pop-Location; throw '未找到母盘 ISO' }
+          $sizeGB = [math]::Round((Get-Item $master).Length / 1GB, 2)
+          Write-Host "母盘: $master ($sizeGB GB)"
+
+          # 直接使用上游脚本集（Start.cmd 会按镜像 build/arch 自动选清单并下载补丁）
+          cmd /c Start.cmd
+          Write-Host "Start.cmd 退出码: $LASTEXITCODE"
+          Pop-Location
+
+      - name: 7. 读取集成后镜像的真实版本
+        if: steps.gate.outputs.skip != 'true'
+        id: ver
+        shell: pwsh
+        run: |
+          $master = $env:MASTER_ISO
+          $out = Get-ChildItem -Path $env:SCRIPTS_DIR -Filter *.iso |
+                 Where-Object { $_.Name -ne $master } |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $out) { throw '未检测到集成后的 ISO，补丁可能未成功应用' }
+          Write-Host "产物: $($out.Name) ($([math]::Round($out.Length / 1GB, 2)) GB)"
+
+          $build  = $null
+          $source = ''
+          foreach ($name in @('install.wim', 'install.esd')) {
+            $img = Join-Path (Join-Path $env:SCRIPTS_DIR 'ISO\sources') $name
+            if (-not (Test-Path $img)) { continue }
+            $info  = & dism.exe /English /Get-WimInfo /WimFile:$img /Index:1 2>$null
+            $major = $null
+            $spb   = $null
+            foreach ($line in $info) {
+              if ($line -match 'Version\s*:\s*10\.0\.(\d+)')    { $major = $Matches[1] }
+              if ($line -match 'ServicePack Build\s*:\s*(\d+)') { $spb   = $Matches[1] }
+            }
+            if ($major -and $spb) { $build = "${major}.${spb}"; $source = 'DISM 镜像元数据'; break }
+          }
+          if (-not $build -and $out.Name -match '^(\d+\.\d+)\.') {
+            $build  = $Matches[1]
+            $source = 'ISO 文件名（W10UI 依镜像生成）'
+          }
+          if (-not $build) { throw '无法读取集成后镜像的版本号' }
+
+          Write-Host "实际版本: $build （来源: $source）"
+          "DETECTED_VER=$build"  | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "VER_SOURCE=$source"   | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "build=$build"         | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "iso=$($out.FullName)" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 8. 校验版本（防止静默产出旧版本）
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $build    = $env:DETECTED_VER
+          $prev     = $env:PREV_BUILD
+          $minBuild = '${{ inputs.min_build }}'
+
+          if ($build -notmatch '^\d+\.\d+$') { throw "版本号格式异常: $build" }
+
+          if ($minBuild -ne '' -and [version]$build -lt [version]$minBuild) {
+            throw "版本 $build 低于设定下限 $minBuild，补丁未正确集成"
+          }
+          if ($prev -ne '' -and [version]$build -lt [version]$prev) {
+            throw "版本回退: 本次 $build < 上次 $prev，请检查补丁清单与 W10UI 版本"
+          }
+          if ($prev -ne '' -and [version]$build -eq [version]$prev) {
+            Write-Host "::warning::版本与上次相同 ($build)，清单有变化但版本未前进，请确认是否仅清单修订"
+          }
+          Write-Host "校验通过: $build"
+
+      - name: 9. 打包
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $prefix = $env:FILE_PREFIX
+          $ver    = $env:DETECTED_VER
+          $name   = "${prefix}-${ver}.7z"
+          Get-ChildItem -Filter "${prefix}-*.7z.*" -ErrorAction SilentlyContinue | Remove-Item -Force
+          7z a -v1000M -mx=3 -mmt=on $name '${{ steps.ver.outputs.iso }}'
+          if ($LASTEXITCODE -ne 0) { throw '打包失败' }
+          $parts = Get-ChildItem -Filter "${prefix}-${ver}.7z.*"
+          $total = ($parts | Measure-Object Length -Sum).Sum
+          Write-Host "打包完成: $([math]::Round($total / 1GB, 2)) GB，共 $($parts.Count) 个分卷"
+
+      - name: 10. 生成发布正文
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $prefix = $env:FILE_PREFIX
+          $ver    = $env:DETECTED_VER
+          $repo   = '${{ github.repository }}'
+          $tag    = $env:TARGET_TAG
+
+          $lines = @(
+            '### 构建信息'
+            "- **构建时间（北京）**：$($env:BJ_TIME)"
+            "- **版本号（镜像实测）**：Build $ver"
+            "- **版本来源**：$($env:VER_SOURCE)"
+            "- **补丁清单指纹**：``$($env:PATCH_FP)``"
+            "- **流水线**：${{ github.server_url }}/$repo/actions/runs/${{ github.run_id }}"
+            ''
+            "<!-- BUILD=${ver} -->"
+            "<!-- PATCH_FP=$($env:PATCH_FP) -->"
+            ''
+            '#### 下载加速（gh-proxy）'
+            '| 文件名 | 下载链接 |'
+            '| :--- | :--- |'
+          )
+          Get-ChildItem -Filter "${prefix}-${ver}.7z.*" | Sort-Object Name | ForEach-Object {
+            $lines += "| $($_.Name) | [点击下载](https://cdn.gh-proxy.org/https://github.com/$repo/releases/download/$tag/$($_.Name)) |"
+          }
+          $lines -join "`n" | Out-File release_body.txt -Encoding utf8
+
+      - name: 11. 移动滚动 tag 到当前提交
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          git tag -f $env:TARGET_TAG $env:GITHUB_SHA
+          git push -f origin "refs/tags/$($env:TARGET_TAG)"
+          if ($LASTEXITCODE -ne 0) { throw '滚动 tag 更新失败' }
+
+      - name: 12. 发布
+        if: steps.gate.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.target_tag }}
+          name: ${{ inputs.label }} Build ${{ env.DETECTED_VER }} (${{ env.BJ_DATE }})
+          body_path: release_body.txt
+          files: ${{ inputs.file_prefix }}-${{ env.DETECTED_VER }}.7z.*
+          make_latest: true
+
+      - name: 13. 清理上一版资产
+        if: steps.gate.outputs.skip != 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $keep   = "$($env:FILE_PREFIX)-$($env:DETECTED_VER).7z"
+          $assets = gh release view $env:TARGET_TAG --json assets --jq '.assets[].name' 2>$null
+          foreach ($a in $assets) {
+            if ($a -like "$($env:FILE_PREFIX)-*" -and -not $a.StartsWith($keep)) {
+              Write-Host "删除旧资产: $a"
+              gh release delete-asset $env:TARGET_TAG $a -y
+            }
+          }
+
+      - name: 14. 汇总
+        if: always()
+        shell: pwsh
+        run: |
+          if ('${{ steps.gate.outputs.skip }}' -eq 'true') {
+            "### ${{ inputs.label }}：无新补丁，本次跳过" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          } else {
+            "### ${{ inputs.label }}：Build $($env:DETECTED_VER)（$($env:VER_SOURCE)）" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
