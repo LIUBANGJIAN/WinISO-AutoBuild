@@ -17,4 +17,5 @@ jobs:
       master_iso: cn_windows_10_enterprise_2016_ltsb_x64_dvd_9060409.iso
       master_release: Windows10ISO
       master_parts: 2
+      master_repo: ${{ github.repository }}
       patch_script: script_14393_x64.meta4

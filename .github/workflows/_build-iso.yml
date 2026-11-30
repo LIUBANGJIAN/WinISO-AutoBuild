@@ -35,7 +35,12 @@ on:
         required: true
         type: string
       master_repo:
-        description: 母盘来源仓库，默认上游；镜像到自己仓库后改这里即可
+        description: 母盘首选来源仓库（本仓库已镜像母盘时传 github.repository）
+        required: false
+        type: string
+        default: yuanpeirong/UpdateWinISO
+      master_repo_fallback:
+        description: 首选来源缺资产时的回退仓库
         required: false
         type: string
         default: yuanpeirong/UpdateWinISO
@@ -164,13 +169,33 @@ jobs:
           # 分卷资产名是「去掉 .iso 扩展名」的形式，如 xxx_033b7312.7z.001
           $base   = [System.IO.Path]::GetFileNameWithoutExtension($master)
           $parts  = [int]'${{ inputs.master_parts }}'
+
+          # 首选本仓库镜像，缺失时回退上游，回退会打 warning
+          $primary  = '${{ inputs.master_repo }}'
+          $fallback = '${{ inputs.master_repo_fallback }}'
+          $sources  = @($primary)
+          if ($fallback -and $fallback -ne $primary) { $sources += $fallback }
+          Write-Host "母盘来源优先级: $($sources -join ' -> ')"
+
           Push-Location $env:SCRIPTS_DIR
           for ($i = 1; $i -le $parts; $i++) {
-            $n = '{0:D3}' -f $i
-            $url = "https://github.com/${{ inputs.master_repo }}/releases/download/${{ inputs.master_release }}/${base}.7z.${n}"
-            Write-Host "下载分卷 ${n}/${parts} ..."
-            curl.exe -fL --retry 5 --retry-delay 5 --retry-all-errors -o "${base}.7z.${n}" $url
-            if ($LASTEXITCODE -ne 0) { Pop-Location; throw "分卷下载失败: $url" }
+            $n   = '{0:D3}' -f $i
+            $dst = "${base}.7z.${n}"
+            $ok  = $false
+            foreach ($repo in $sources) {
+              $url = "https://github.com/$repo/releases/download/${{ inputs.master_release }}/${dst}"
+              Write-Host "下载分卷 ${n}/${parts}  <- $repo"
+              if (Test-Path $dst) { Remove-Item $dst -Force }
+              curl.exe -fL --retry 3 --retry-delay 5 --retry-all-errors --silent --show-error -o $dst $url
+              if ($LASTEXITCODE -eq 0 -and (Test-Path $dst) -and (Get-Item $dst).Length -gt 0) {
+                $ok = $true
+                if ($repo -ne $primary) { Write-Host "::warning::分卷 ${n} 取自回退仓库 $repo（本仓库镜像缺失）" }
+                break
+              }
+              Write-Host "::warning::来源 $repo 不可用，尝试下一个: $url"
+              if (Test-Path $dst) { Remove-Item $dst -Force }
+            }
+            if (-not $ok) { Pop-Location; throw "分卷 ${n} 下载失败：所有来源均不可用" }
           }
           Pop-Location
 

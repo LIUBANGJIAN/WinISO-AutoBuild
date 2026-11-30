@@ -1,0 +1,160 @@
+name: 镜像母盘 ISO
+
+# 把上游 fork 的母盘 Release 资产转存到本仓库，避免构建依赖外部仓库。
+# 手工触发，增量执行：已存在且体积一致的资产自动跳过。
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_22h2:
+        description: 同时镜像 Windows 10 22H2 母盘（额外约 6.3 GiB）
+        type: boolean
+        default: false
+      force:
+        description: 已存在的资产也强制重新上传
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-masters
+  cancel-in-progress: false
+
+env:
+  SRC_REPO: yuanpeirong/UpdateWinISO
+  SRC_RELEASES: Windows10ISO Windows11ISO
+
+jobs:
+  mirror:
+    name: 转存母盘
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: 0. 环境检查
+        run: |
+          df -h /tmp | tail -1
+          echo "目标仓库: $GITHUB_REPOSITORY"
+          echo "来源仓库: $SRC_REPO"
+          gh --version | head -1
+
+      - name: 1. 转存分卷
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INCLUDE_22H2: ${{ inputs.include_22h2 }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          total=0
+          uploaded=0
+          skipped=0
+
+          for TAG in $SRC_RELEASES; do
+            echo "::group::Release $TAG"
+
+            # 本仓库同名 Release 不存在则创建
+            if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --title "母盘镜像 $TAG" \
+                --notes "从 \`$SRC_REPO\` 镜像的 Windows 母盘分卷，供本仓库构建流水线使用。请勿手工修改。"
+              echo "已创建 Release: $TAG"
+            fi
+
+            # 上游资产清单与本地已有清单
+            gh api --paginate "repos/$SRC_REPO/releases/tags/$TAG" \
+              --jq '.assets[] | [.name, .size] | @tsv' > /tmp/up.tsv
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              --jq '.assets[] | [.name, .size] | @tsv' > /tmp/own.tsv || true
+            touch /tmp/own.tsv
+
+            # 过滤：22H2 默认不镜像
+            awk -F'\t' -v inc="$INCLUDE_22H2" '
+              $1 ~ /consumer_editions_version_22h2/ && inc != "true" { next }
+              { print }
+            ' /tmp/up.tsv > /tmp/plan.tsv
+
+            while IFS=$'\t' read -r NAME SIZE; do
+              [ -n "${NAME:-}" ] || continue
+              total=$((total+1))
+              PREV=$(awk -F'\t' -v n="$NAME" '$1==n {print $2; exit}' /tmp/own.tsv)
+
+              if [ "$PREV" = "$SIZE" ] && [ "$FORCE" != "true" ]; then
+                echo "· 跳过 $NAME（已存在，$((SIZE/1048576)) MB）"
+                skipped=$((skipped+1))
+                continue
+              fi
+
+              echo "↓ 下载 $NAME（$((SIZE/1048576)) MB）"
+              URL="https://github.com/$SRC_REPO/releases/download/$TAG/$NAME"
+              curl -fL --retry 5 --retry-delay 5 --retry-all-errors --silent --show-error \
+                -o "/tmp/$NAME" "$URL"
+
+              ACTUAL=$(stat -c%s "/tmp/$NAME")
+              if [ "$ACTUAL" != "$SIZE" ]; then
+                echo "::error::$NAME 体积不符：本地 $ACTUAL，上游 $SIZE"
+                exit 1
+              fi
+
+              echo "↑ 上传 $NAME"
+              gh release upload "$TAG" "/tmp/$NAME" --repo "$GITHUB_REPOSITORY" --clobber
+              rm -f "/tmp/$NAME"
+              uploaded=$((uploaded+1))
+            done < /tmp/plan.tsv
+
+            echo "::endgroup::"
+          done
+
+          echo "资产总数 $total，本次上传 $uploaded，跳过 $skipped"
+          {
+            echo "### 母盘镜像结果"
+            echo ""
+            echo "| 项 | 数量 |"
+            echo "|---|---|"
+            echo "| 上游资产 | $total |"
+            echo "| 本次上传 | $uploaded |"
+            echo "| 已存在跳过 | $skipped |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 2. 校验完整性
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INCLUDE_22H2: ${{ inputs.include_22h2 }}
+        run: |
+          set -euo pipefail
+          BAD=0
+          {
+            echo ""
+            echo "| Release | 资产 | 体积 | 状态 |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for TAG in $SRC_RELEASES; do
+            gh api --paginate "repos/$SRC_REPO/releases/tags/$TAG" \
+              --jq '.assets[] | [.name, .size] | @tsv' > /tmp/up.tsv
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              --jq '.assets[] | [.name, .size] | @tsv' > /tmp/own.tsv || true
+            touch /tmp/own.tsv
+
+            while IFS=$'\t' read -r NAME SIZE; do
+              [ -n "${NAME:-}" ] || continue
+              case "$NAME" in *consumer_editions_version_22h2*)
+                [ "$INCLUDE_22H2" = "true" ] || continue ;;
+              esac
+              OWN=$(awk -F'\t' -v n="$NAME" '$1==n {print $2; exit}' /tmp/own.tsv)
+              H=$(printf '%.2f' "$(echo "$SIZE/1073741824" | bc -l)")
+              if [ "$OWN" = "$SIZE" ]; then
+                echo "| $TAG | $NAME | ${H} GiB | 一致 |" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "| $TAG | $NAME | ${H} GiB | **缺失或体积不符** |" >> "$GITHUB_STEP_SUMMARY"
+                echo "::error::$TAG/$NAME 校验失败（本地 ${OWN:-无}，上游 $SIZE）"
+                BAD=$((BAD+1))
+              fi
+            done < /tmp/up.tsv
+          done
+
+          if [ "$BAD" -gt 0 ]; then
+            echo "::error::$BAD 个资产未就绪"
+            exit 1
+          fi
+          echo "全部资产校验通过"

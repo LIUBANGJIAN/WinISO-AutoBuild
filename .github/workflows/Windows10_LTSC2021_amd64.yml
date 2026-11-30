@@ -17,5 +17,6 @@ jobs:
       master_iso: zh-cn_windows_10_enterprise_ltsc_2021_x64_dvd_033b7312.iso
       master_release: Windows10ISO
       master_parts: 3
+      master_repo: ${{ github.repository }}
       patch_script: script_19041_x64.meta4
       min_build: '19044.7850'

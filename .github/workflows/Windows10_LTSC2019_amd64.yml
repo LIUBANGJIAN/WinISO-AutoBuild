@@ -17,4 +17,5 @@ jobs:
       master_iso: cn_windows_10_enterprise_ltsc_2019_x64_dvd_9c09ff24.iso
       master_release: Windows10ISO
       master_parts: 3
+      master_repo: ${{ github.repository }}
       patch_script: script_17763_x64.meta4
