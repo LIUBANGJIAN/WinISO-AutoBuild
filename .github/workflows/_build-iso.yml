@@ -165,6 +165,7 @@ jobs:
       - name: 6. 集成补丁
         if: steps.gate.outputs.skip != 'true'
         shell: pwsh
+        timeout-minutes: 240
         run: |
           $master = $env:MASTER_ISO
           $base   = [System.IO.Path]::GetFileNameWithoutExtension($master)
@@ -179,11 +180,35 @@ jobs:
           $sizeGB = [math]::Round((Get-Item $master).Length / 1GB, 2)
           Write-Host "母盘: $master ($sizeGB GB)"
 
-          # 直接使用上游脚本集（Start.cmd 会按镜像 build/arch 自动选清单并下载补丁）
-          cmd /c Start.cmd
+          # 记录构建前的 ISO 快照，用于识别新产物（不靠文件名猜测）
+          $before = @{}
+          Get-ChildItem -Filter *.iso | ForEach-Object { $before[$_.Name] = $_.Length }
+
+          # 上游 10.67 把 `if %autostart% neq 0 goto :eof` 注释掉了，即使 W10UI.ini 里
+          # AutoStart=1，脚本结尾仍会弹 choice（W10UI 的 Press 9/q、Start.cmd 的 Press 7）。
+          # 无控制台时 choice 会报「文件没有内容或没有包含有效的选项」并阻塞到步骤超时。
+          # 这里把退出键通过管道喂进去：choice 读到合法按键立即返回，不再依赖控制台。
+          $keys = "q`r`n7`r`n"
+          $log  = Join-Path $env:RUNNER_TEMP 'integrate.log'
+          $eap  = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'   # 原生进程的 stderr 不该中断步骤
+          $keys | cmd /c Start.cmd 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log
           $buildExit = $LASTEXITCODE
           $LASTEXITCODE = 0
-          Write-Host "Start.cmd 退出码: $buildExit"
+          $ErrorActionPreference = $eap
+          Write-Host "Start.cmd 已返回，退出码 $buildExit（交互提示的返回值，不代表构建结果）"
+
+          # 以产物判定成败：批处理在各错误分支都是 goto :eof，退出码不可信
+          $out = @(Get-ChildItem -Filter *.iso |
+                   Where-Object { -not $before.ContainsKey($_.Name) -or $before[$_.Name] -ne $_.Length } |
+                   Sort-Object LastWriteTime -Descending)
+          if ($out.Count -eq 0) {
+            Pop-Location
+            if (Test-Path $log) { Write-Host '--- 集成日志末尾 ---'; Get-Content $log -Tail 50 | Write-Host }
+            throw '集成结束但未产出新 ISO：补丁未正确集成'
+          }
+          $out | ForEach-Object { Write-Host "产出: $($_.Name) ($([math]::Round($_.Length / 1GB, 2)) GB)" }
+          "NEW_ISO=$($out[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           Pop-Location
 
       - name: 7. 读取集成后镜像的真实版本
@@ -192,9 +217,13 @@ jobs:
         shell: pwsh
         run: |
           $master = $env:MASTER_ISO
-          $out = Get-ChildItem -Path $env:SCRIPTS_DIR -Filter *.iso |
-                 Where-Object { $_.Name -ne $master } |
-                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $out = if ($env:NEW_ISO -and (Test-Path $env:NEW_ISO)) {
+                   Get-Item $env:NEW_ISO
+                 } else {
+                   Get-ChildItem -Path $env:SCRIPTS_DIR -Filter *.iso |
+                     Where-Object { $_.Name -ne $env:MASTER_ISO } |
+                     Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                 }
           if (-not $out) { throw '未检测到集成后的 ISO，补丁可能未成功应用' }
           Write-Host "产物: $($out.Name) ($([math]::Round($out.Length / 1GB, 2)) GB)"
 
