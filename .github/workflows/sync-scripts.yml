@@ -46,19 +46,28 @@ jobs:
           echo "上游提交: $SHA"
 
       - name: 3. 覆盖内置副本
+        id: apply
         run: |
           set -euo pipefail
           OLD_VER=$(grep -m1 -oE '^@set uiv=v?[0-9.]+' vendor/w10ui/W10UI.cmd | grep -oE '[0-9.]+' || echo '?')
           rsync -a --delete /tmp/src/ vendor/w10ui/
           NEW_VER=$(grep -m1 -oE '^@set uiv=v?[0-9.]+' vendor/w10ui/W10UI.cmd | grep -oE '[0-9.]+' || echo '?')
+
+          if [ "$NEW_VER" = "?" ]; then echo "::error::无法读取 W10UI 版本号"; exit 1; fi
           echo "W10UI: $OLD_VER -> $NEW_VER"
           echo "OLD_VER=$OLD_VER" >> "$GITHUB_ENV"
           echo "NEW_VER=$NEW_VER" >> "$GITHUB_ENV"
 
-          # 版本回退直接拦截，避免上游误操作把脚本带旧
-          if [ "$NEW_VER" = "?" ]; then echo "::error::无法读取 W10UI 版本号"; exit 1; fi
+          # 只有内容真的变了才写记录并提交，避免每天因时间戳产生空提交
+          if [ -z "$(git status --porcelain vendor/w10ui)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git status --porcelain vendor/w10ui | head -20
+          fi
 
       - name: 4. 更新上游记录
+        if: steps.apply.outputs.changed == 'true'
         run: |
           set -euo pipefail
           COUNT=$(find vendor/w10ui -type f | wc -l)
@@ -95,15 +104,10 @@ jobs:
           EOF
 
       - name: 5. 提交变更
+        if: steps.apply.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          if git diff --quiet && git diff --cached --quiet; then
-            echo "与上游一致，无需提交"
-            echo "### 同步结果：无变化（上游 \`${UPSTREAM_SHA:0:8}\`，W10UI v${NEW_VER}）" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          CHANGED=$(git diff --stat | tail -1)
+          CHANGED=$(git status --porcelain vendor | wc -l)
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A vendor
@@ -117,5 +121,10 @@ jobs:
             echo "|---|---|"
             echo "| 上游提交 | \`${UPSTREAM_SHA:0:8}\` |"
             echo "| W10UI | ${OLD_VER} → **${NEW_VER}** |"
-            echo "| 变更 | ${CHANGED} |"
+            echo "| 变更条目 | ${CHANGED} |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 6. 汇总
+        if: steps.apply.outputs.changed != 'true'
+        run: |
+          echo "### 同步结果：与上游一致（\`${UPSTREAM_SHA:0:8}\`，W10UI v${NEW_VER}）" >> "$GITHUB_STEP_SUMMARY"
