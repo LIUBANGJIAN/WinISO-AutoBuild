@@ -383,40 +383,45 @@ jobs:
           }
           $lines -join "`n" | Out-File release_body.txt -Encoding utf8
 
-      - name: 11. 确认滚动 tag 可用
+      - name: 11. 重置下载锚点（让 Release 排序反映构建时间）
         if: steps.gate.outputs.skip != 'true'
         shell: pwsh
         run: |
-          # 不能移动 tag：GITHUB_TOKEN（Actions App）永远没有 workflows 权限，
-          # 一旦目标提交相对旧 tag 引入了 .github/workflows 变更，push 会被拒绝：
-          #   refusing to allow a GitHub App to create or update workflow ... without `workflows` permission
-          # 滚动 tag 只作为固定下载锚点，构建提交记录在发布正文里。
+          # GitHub Releases 页按 created_at 倒序排列，而 release 的 created_at 取自
+          # **tag 所指提交的提交日期**（并非发布时间）。滚动 tag 若一直指向几个月前
+          # 的提交，产物就会永远沉在发布页底部，母盘镜像反而排第一。
+          #
+          # GITHUB_TOKEN 不允许「移动」已存在的 tag（目标提交若引入 .github/workflows
+          # 变更会被 workflows 权限拒绝），但允许「删除后新建」。因此每次构建：
+          #   删旧 Release -> 删旧 tag -> 新建 tag 指向当前提交
+          # 新 Release 的 created_at 即为本次构建提交的日期，排序恢复为时间序。
           $repo = '${{ github.repository }}'
           $tag  = $env:TARGET_TAG
 
-          # 本步只做「提示」，绝不因 tag 状态让整轮 80 分钟的构建付之东流：
-          # 发布步骤本身会在 tag 缺失时尝试创建，真失败会在发布步骤暴露。
-          $repo = '${{ github.repository }}'
-          $tag  = $env:TARGET_TAG
-
-          $ref = gh api "repos/$repo/git/ref/tags/$tag" 2>$null
-          $code = $LASTEXITCODE
+          gh release view $tag --json id 2>$null | Out-Null
+          $hasRel = $LASTEXITCODE
           $LASTEXITCODE = 0
-
-          if ($code -eq 0) {
-            $sha = ($ref | ConvertFrom-Json).object.sha
-            Write-Host "滚动 tag 已存在: $tag -> $($sha.Substring(0,7))（保持不动，作为固定下载锚点）"
-          } else {
-            Write-Host "::warning::滚动 tag $tag 不存在，尝试创建"
-            @{ ref = "refs/tags/$tag"; sha = $env:GITHUB_SHA } | ConvertTo-Json -Compress |
-              Out-File tag.json -Encoding utf8
-            gh api -X POST "repos/$repo/git/refs" --input tag.json 2>&1 | Write-Host
-            $c2 = $LASTEXITCODE
+          if ($hasRel -eq 0) {
+            gh release delete $tag -y 2>&1 | Write-Host
             $LASTEXITCODE = 0
-            if ($c2 -ne 0) {
-              Write-Host "::warning::无法创建滚动 tag $tag（GITHUB_TOKEN 无 workflows 权限），改由发布步骤尝试"
-            }
+            Write-Host "已删除旧 Release: $tag（分卷资产随本次构建重新上传）"
+          } else {
+            Write-Host "无旧 Release: $tag"
           }
+
+          gh api -X DELETE "repos/$repo/git/refs/tags/$tag" 2>&1 | Out-Null
+          $LASTEXITCODE = 0
+          Write-Host "已移除旧 tag: $tag"
+
+          @{ ref = "refs/tags/$tag"; sha = $env:GITHUB_SHA } | ConvertTo-Json -Compress |
+            Out-File tag.json -Encoding utf8
+          gh api -X POST "repos/$repo/git/refs" --input tag.json -q '.ref' 2>&1 | Write-Host
+          if ($LASTEXITCODE -ne 0) {
+            $LASTEXITCODE = 0
+            throw "无法新建 tag $tag，发布无法继续"
+          }
+          $LASTEXITCODE = 0
+          Write-Host "已新建 tag $tag -> $($env:GITHUB_SHA.Substring(0,7))"
 
       - name: 12. 发布
         if: steps.gate.outputs.skip != 'true'
