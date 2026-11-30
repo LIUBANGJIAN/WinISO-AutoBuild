@@ -149,13 +149,15 @@ jobs:
         shell: pwsh
         run: |
           $master = $env:MASTER_ISO
+          # 分卷资产名是「去掉 .iso 扩展名」的形式，如 xxx_033b7312.7z.001
+          $base   = [System.IO.Path]::GetFileNameWithoutExtension($master)
           $parts  = [int]'${{ inputs.master_parts }}'
           Push-Location $env:SCRIPTS_DIR
           for ($i = 1; $i -le $parts; $i++) {
             $n = '{0:D3}' -f $i
-            $url = "https://github.com/${{ inputs.master_repo }}/releases/download/${{ inputs.master_release }}/${master}.7z.${n}"
+            $url = "https://github.com/${{ inputs.master_repo }}/releases/download/${{ inputs.master_release }}/${base}.7z.${n}"
             Write-Host "下载分卷 ${n}/${parts} ..."
-            curl.exe -fL --retry 5 --retry-delay 5 --retry-all-errors -o "${master}.7z.${n}" $url
+            curl.exe -fL --retry 5 --retry-delay 5 --retry-all-errors -o "${base}.7z.${n}" $url
             if ($LASTEXITCODE -ne 0) { Pop-Location; throw "分卷下载失败: $url" }
           }
           Pop-Location
@@ -165,11 +167,12 @@ jobs:
         shell: pwsh
         run: |
           $master = $env:MASTER_ISO
+          $base   = [System.IO.Path]::GetFileNameWithoutExtension($master)
           Push-Location $env:SCRIPTS_DIR
 
           # 目录内必须只剩母盘，避免 Start.cmd 认错 ISO
           Get-ChildItem -Filter *.iso -ErrorAction SilentlyContinue | Remove-Item -Force
-          7z x "${master}.7z.001" -y | Out-Null
+          7z x "${base}.7z.001" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw '母盘解压失败' }
           Get-ChildItem -Filter *.7z.* -ErrorAction SilentlyContinue | Remove-Item -Force
           if (-not (Test-Path $master)) { Pop-Location; throw '未找到母盘 ISO' }
