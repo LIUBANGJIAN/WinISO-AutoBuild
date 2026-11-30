@@ -2,6 +2,11 @@ name: Windows10_LTSB2016_amd64_Auto
 
 on:
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 忽略补丁指纹，强制重建
+        type: boolean
+        default: false
   schedule:
     - cron: '0 */6 * * *'
 
@@ -19,3 +24,4 @@ jobs:
       master_parts: 2
       master_repo: ${{ github.repository }}
       patch_script: script_14393_x64.meta4
+      skip_if_unchanged: ${{ inputs.force_rebuild != true }}

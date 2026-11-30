@@ -2,6 +2,11 @@ name: Windows11_LTSC2024_amd64_Auto
 
 on:
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 忽略补丁指纹，强制重建
+        type: boolean
+        default: false
   schedule:
     - cron: '15 */6 * * *'
 
@@ -19,3 +24,4 @@ jobs:
       master_parts: 3
       master_repo: ${{ github.repository }}
       patch_script: script_26100_x64.meta4
+      skip_if_unchanged: ${{ inputs.force_rebuild != true }}
