@@ -227,7 +227,9 @@ jobs:
       - name: 6. 集成补丁
         if: steps.gate.outputs.skip != 'true'
         shell: pwsh
-        timeout-minutes: 240
+        # 镜像数决定耗时：Server 2025 为 install.wim 4 索引 + boot.wim 2 索引，
+        # 实测 156.5 分钟（run 49005026891），240 分钟余量仅 35%，故放宽至 330。
+        timeout-minutes: 330
         run: |
           $master = $env:MASTER_ISO
           $base   = [System.IO.Path]::GetFileNameWithoutExtension($master)
