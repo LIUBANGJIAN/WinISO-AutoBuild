@@ -1,0 +1,31 @@
+name: WindowsServer2025_amd64_Auto
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 忽略补丁指纹，强制重建
+        type: boolean
+        default: false
+  schedule:
+    - cron: '7 */6 * * *'
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_build-iso.yml
+    with:
+      label: Server 2025
+      file_prefix: WindowsServer2025_amd64
+      target_tag: WindowsServer_2025_Builds
+      master_iso: 26200.34034.261211-0800.ge_refresh_server_2025_x64frev_zh-cn_b3d5d6ec.iso
+      master_release: Server2025ISO
+      master_parts: 4
+      master_repo: ${{ github.repository }}
+      # 本平台母盘只存在于本仓库（上游无 Server 版），禁用回退源，避免 404 噪声
+      master_repo_fallback: ''
+      patch_script: script_server_26100_x64.meta4
+      skip_if_unchanged: ${{ inputs.force_rebuild != true }}
+      # 下限只防回退到 26100 基线，不锁定具体 build：实际版本号由 DISM 实测推导
+      min_build: '26200.1'
