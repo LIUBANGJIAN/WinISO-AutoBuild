@@ -1,0 +1,241 @@
+name: 导入母盘 ISO
+
+# 用途：把外部直链的 ISO 下载到 runner，校验指纹后切成 <2GiB 分卷，存入本仓库 Release，
+# 使其成为 _build-iso.yml 可直接消费的母盘（分卷命名 <基名>.7z.001，归档内文件 <基名>.iso）。
+#
+# 设计约束：
+#   1. 必须提供 SHA-256，指纹不符立即失败——母盘损坏会让所有平台的构建白跑 1~2 小时，
+#      且要到第 8 步版本校验才会暴露。
+#   2. 只发 GET，不发 HEAD。夸克 OSS 直链对 HEAD 返回 403，对 GET 正常 206/200。
+#   3. 单卷 1900 MiB，低于 GitHub 单文件 2,000,000,000 字节上限。
+#   4. 临时签名链接有效期有限（夸克约 3 天），过期后需重新生成并再跑一次。
+#   5. Release 用 --latest=false，避免母盘抢占 Releases 页首位置。
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: ISO 下载直链（支持 302 跳转；临时签名链接注意有效期）
+        required: true
+        type: string
+        default: 'https://alist.lbj3.top:8443/d/root/quark/SOFT%E8%87%AA%E5%8A%A8%E8%BD%AC%E5%AD%98/%E5%8E%9F%E7%89%88%E9%9B%86%E6%88%90%E6%9B%B4%E6%96%B0ISO%E9%95%9C%E5%83%8F/WinSvr2025_with_update_%E9%9B%86%E6%88%90%E6%9B%B4%E6%96%B0/Server_2025_26200.34034_2026.12%20-%20%E6%9C%80%E6%96%B0%20-%20New/26200.34034.261211-0800.ge_refresh_server_2025_x64frev_zh-cn_b3d5d6ec.iso'
+      asset_base:
+        description: 资产基名（不含 .iso），分卷将命名为 <基名>.7z.001
+        required: true
+        type: string
+        default: '26200.34034.261211-0800.ge_refresh_server_2025_x64frev_zh-cn_b3d5d6ec'
+      expect_sha256:
+        description: 期望 SHA-256（64 位十六进制）
+        required: true
+        type: string
+        default: '7c8cbcd2429a965b0c413384ac0d0cbb3709c103eff01b3b48b8e38db3d5d6ec'
+      expect_size:
+        description: 期望字节数
+        required: true
+        type: string
+        default: '7454013440'
+      release_tag:
+        description: 母盘 Release tag
+        required: true
+        type: string
+        default: 'Server2025ISO'
+      part_size:
+        description: 分卷大小（7z -v 语法，必须小于 2GiB）
+        required: true
+        type: string
+        default: '1900m'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ingest-master
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    name: 下载并入库
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SRC_URL: ${{ inputs.source_url }}
+      ASSET_BASE: ${{ inputs.asset_base }}
+      EXPECT_SHA: ${{ inputs.expect_sha256 }}
+      EXPECT_SIZE: ${{ inputs.expect_size }}
+      REL_TAG: ${{ inputs.release_tag }}
+      PART_SIZE: ${{ inputs.part_size }}
+
+    steps:
+      - name: 0. 环境与磁盘检查
+        shell: pwsh
+        run: |
+          $sevenZip = @(
+            (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe')
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $sevenZip) { throw 'runner 上未找到 7z.exe' }
+          "SEVEN_ZIP=$sevenZip" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "7z: $sevenZip"
+
+          $free = [math]::Round((Get-PSDrive -Name C).Free / 1GB, 2)
+          Write-Host "C: 可用空间 $free GB（下载 7GB + 切卷 7GB，峰值约 15GB）"
+          if ($free -lt 20) { throw "磁盘空间不足：$free GB" }
+
+          Write-Host "源地址: $env:SRC_URL"
+          Write-Host "期望体积: $env:EXPECT_SIZE 字节"
+          Write-Host "期望指纹: $env:EXPECT_SHA"
+          Write-Host "目标 Release: $env:REL_TAG  / 分卷大小 $env:PART_SIZE"
+
+      - name: 1. 下载 ISO
+        shell: pwsh
+        timeout-minutes: 280
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'iso-in'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $raw = Join-Path $dir 'source.bin'
+          $expect = [int64]$env:EXPECT_SIZE
+          $done = $false
+
+          for ($attempt = 1; $attempt -le 4; $attempt++) {
+            # 注意：不能命名为 $args（PowerShell 自动变量）
+            $curlArgs = @(
+              '-fL', '--retry', '3', '--retry-delay', '10', '--retry-all-errors',
+              '--connect-timeout', '30', '--show-error', '--progress-bar'
+            )
+            if ((Test-Path $raw) -and (Get-Item $raw).Length -gt 0) {
+              $held = [math]::Round((Get-Item $raw).Length / 1GB, 2)
+              Write-Host "第 $attempt 次尝试，从 $held GB 处续传"
+              $curlArgs += @('-C', '-')
+            } else {
+              Write-Host "第 $attempt 次尝试，全新下载"
+            }
+
+            curl.exe @curlArgs -o $raw $env:SRC_URL
+            $code = $LASTEXITCODE
+
+            if ($code -eq 0 -and (Test-Path $raw) -and (Get-Item $raw).Length -eq $expect) {
+              Write-Host "下载完成：$((Get-Item $raw).Length) 字节"
+              $done = $true
+              break
+            }
+            $have = if (Test-Path $raw) { (Get-Item $raw).Length } else { 0 }
+            Write-Host "::warning::第 $attempt 次失败（curl=$code，已有 $have/${expect} 字节），15 秒后重试"
+            Start-Sleep -Seconds 15
+          }
+
+          if (-not $done) {
+            $have = if (Test-Path $raw) { (Get-Item $raw).Length } else { 0 }
+            throw "下载未达期望体积：$have / ${expect} 字节。若为链路过慢导致超时，改用本机取件方案。"
+          }
+          "RAW_ISO=$raw" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 2. SHA-256 指纹校验
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash -Path $env:RAW_ISO -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "实际: $h"
+          Write-Host "期望: $($env:EXPECT_SHA.ToLowerInvariant())"
+          if ($h -ne $env:EXPECT_SHA.ToLowerInvariant()) {
+            throw "SHA-256 不符，拒绝入库：$h"
+          }
+          Write-Host '指纹一致'
+
+      - name: 3. 切分为 <2GiB 分卷
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'iso-stage'
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $isoName = "$env:ASSET_BASE.iso"
+          $isoPath = Join-Path $stage $isoName
+          Move-Item -Path $env:RAW_ISO -Destination $isoPath -Force
+
+          # 必须在 stage 目录内执行，保证归档内是纯文件名（解压后即 <基名>.iso）
+          Push-Location $stage
+          & $env:SEVEN_ZIP a "-v$env:PART_SIZE" -mx0 "$env:ASSET_BASE.7z" $isoName | Out-Null
+          $zcode = $LASTEXITCODE
+          Pop-Location
+          if ($zcode -ne 0) { throw "7z 切卷失败，退出码 $zcode" }
+
+          # 分卷已生成，原始 ISO 立即释放，控制磁盘峰值
+          Remove-Item $isoPath -Force
+
+          $parts = @(Get-ChildItem -Path $stage -Filter "$env:ASSET_BASE.7z.*" | Sort-Object Name)
+          if ($parts.Count -eq 0) { throw '未生成任何分卷' }
+
+          $total = ($parts | Measure-Object -Property Length -Sum).Sum
+          Write-Host "分卷 $($parts.Count) 个，合计 $([math]::Round($total / 1GB, 2)) GB"
+          foreach ($p in $parts) {
+            Write-Host ("  {0}  {1} 字节" -f $p.Name, $p.Length)
+            if ($p.Length -ge 2000000000) { throw "分卷 $($p.Name) 超过 GitHub 单文件上限" }
+          }
+
+          "STAGE_DIR=$stage" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "PART_COUNT=$($parts.Count)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 4. 上传到母盘 Release
+        shell: pwsh
+        run: |
+          gh release view $env:REL_TAG *> $null
+          $viewCode = $LASTEXITCODE
+          $LASTEXITCODE = 0
+
+          if ($viewCode -ne 0) {
+            $notes = @(
+              "本仓库母盘镜像，供构建流水线使用，请勿手工修改。",
+              "",
+              "- 资产基名：``$env:ASSET_BASE``",
+              "- 原始体积：$env:EXPECT_SIZE 字节",
+              "- SHA-256：``$env:EXPECT_SHA``",
+              "- 分卷：``$env:ASSET_BASE.7z.001`` 起，共 $env:PART_COUNT 卷（每卷 $env:PART_SIZE，存储模式未压缩）"
+            ) -join "`n"
+            gh release create $env:REL_TAG --title "母盘镜像 $env:REL_TAG" --latest=false --notes $notes
+            if ($LASTEXITCODE -ne 0) { throw '创建 Release 失败' }
+            Write-Host "已创建 Release: $env:REL_TAG"
+          }
+
+          $files = @(Get-ChildItem -Path $env:STAGE_DIR -Filter "$env:ASSET_BASE.7z.*" |
+            Sort-Object Name | ForEach-Object { $_.FullName })
+          Write-Host "上传 $($files.Count) 个分卷"
+          gh release upload $env:REL_TAG $files --clobber
+          if ($LASTEXITCODE -ne 0) { throw '分卷上传失败' }
+
+      - name: 5. 回读校验并为构建参数取值
+        shell: pwsh
+        run: |
+          $json = gh release view $env:REL_TAG --json assets | ConvertFrom-Json
+          $remote = @{}
+          foreach ($a in $json.assets) { $remote[$a.name] = [int64]$a.size }
+
+          $bad = 0
+          $rows = @()
+          foreach ($p in Get-ChildItem -Path $env:STAGE_DIR -Filter "$env:ASSET_BASE.7z.*" | Sort-Object Name) {
+            $r = $remote[$p.Name]
+            if ($r -eq $p.Length) {
+              $rows += "| $($p.Name) | $($p.Length) | 一致 |"
+            } else {
+              $rows += "| $($p.Name) | $($p.Length) | **远端 $r 不符** |"
+              $bad++
+            }
+          }
+          if ($bad -gt 0) { throw "$bad 个分卷回读校验失败" }
+
+          $summary = @(
+            "### 母盘入库完成",
+            "",
+            "| 分卷 | 字节 | 状态 |",
+            "|---|---|---|"
+          ) + $rows + @(
+            "",
+            "``````",
+            "master_release: $env:REL_TAG",
+            "master_iso: $env:ASSET_BASE.iso",
+            "master_parts: $env:PART_COUNT",
+            "``````",
+            "",
+            "把上面三行填入对应平台入口工作流的调用参数即可。"
+          )
+          $summary -join "`n" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host "入库完成，共 $env:PART_COUNT 卷"
