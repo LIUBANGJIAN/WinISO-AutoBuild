@@ -7,8 +7,11 @@ on:
         description: 忽略补丁指纹，强制重建
         type: boolean
         default: false
-  schedule:
-    - cron: '7 */6 * * *'
+  # 暂不挂定时：母盘为第三方「已集成补丁」的成品，install.wim 内残留
+  # Windows\WinSxS\pending.xml，W10UI 会硬性拒绝（Start.cmd:165-174）。
+  # 待换回未集成的原版母盘、首次手动构建验证通过后再恢复 cron。
+  # schedule:
+  #   - cron: '7 */6 * * *'
 
 jobs:
   build:

@@ -47,6 +47,11 @@ on:
         required: true
         type: string
         default: '1900m'
+      prune_other:
+        description: 上传前删除该 Release 内不属于本母盘的其他资产（换母盘时置 true）
+        required: true
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -68,6 +73,7 @@ jobs:
       EXPECT_SIZE: ${{ inputs.expect_size }}
       REL_TAG: ${{ inputs.release_tag }}
       PART_SIZE: ${{ inputs.part_size }}
+      PRUNE_OTHER: ${{ inputs.prune_other }}
       GH_REPO: ${{ github.repository }}
 
     steps:
@@ -206,6 +212,18 @@ jobs:
             gh release create $env:REL_TAG --repo $env:GH_REPO --target main --title "母盘镜像 $env:REL_TAG" --latest=false --notes $notes
             if ($LASTEXITCODE -ne 0) { throw '创建 Release 失败' }
             Write-Host "已创建 Release: $env:REL_TAG"
+          }
+
+          # 换母盘时文件名会变，--clobber 只在同名生效，旧卷必须显式删除，
+          # 否则 Release 里会同时躺着新旧两套，master_parts 对不上。
+          if ($env:PRUNE_OTHER -eq 'true') {
+            $existing = (gh release view $env:REL_TAG --repo $env:GH_REPO --json assets | ConvertFrom-Json).assets
+            foreach ($a in @($existing)) {
+              if ($a.name -notlike "$env:ASSET_BASE.7z.*") {
+                Write-Host "删除旧资产 $($a.name)（$($a.size) 字节）"
+                gh release delete-asset $env:REL_TAG $a.name --repo $env:GH_REPO -y
+              }
+            }
           }
 
           $files = @(Get-ChildItem -Path $env:STAGE_DIR -Filter "$env:ASSET_BASE.7z.*" |
