@@ -21,22 +21,22 @@ on:
         description: ISO 下载直链（支持 302 跳转；临时签名链接注意有效期）
         required: true
         type: string
-        default: 'http://router.lbj3.top:5244/d/root/123/26200.34034.261211-0800.ge_refresh_server_2025_x64frev_zh-cn_b3d5d6ec.iso'
+        default: 'http://router.lbj3.top:5244/d/root/123/zh-cn_windows_server_2025_updated_nov_2024_x64_dvd_ccbcec44.iso'
       asset_base:
         description: 资产基名（不含 .iso），分卷将命名为 <基名>.7z.001
         required: true
         type: string
-        default: '26200.34034.261211-0800.ge_refresh_server_2025_x64frev_zh-cn_b3d5d6ec'
+        default: 'zh-cn_windows_server_2025_updated_nov_2024_x64_dvd_ccbcec44'
       expect_sha256:
         description: 期望 SHA-256（64 位十六进制）
         required: true
         type: string
-        default: '7c8cbcd2429a965b0c413384ac0d0cbb3709c103eff01b3b48b8e38db3d5d6ec'
+        default: 'b7c57f00be4af061035b05ebdb468349ed5f93f762742a775f2ae2ed40111988'
       expect_size:
         description: 期望字节数
         required: true
         type: string
-        default: '7454013440'
+        default: '7409489920'
       release_tag:
         description: 母盘 Release tag
         required: true
