@@ -7,9 +7,12 @@ name: 导入母盘 ISO
 #   1. 必须提供 SHA-256，指纹不符立即失败——母盘损坏会让所有平台的构建白跑 1~2 小时，
 #      且要到第 8 步版本校验才会暴露。
 #   2. 只发 GET，不发 HEAD。夸克 OSS 直链对 HEAD 返回 403，对 GET 正常 206/200。
-#   3. 单卷 1900 MiB，低于 GitHub 单文件 2,000,000,000 字节上限。
-#   4. 临时签名链接有效期有限（夸克约 3 天），过期后需重新生成并再跑一次。
-#   5. Release 用 --latest=false，避免母盘抢占 Releases 页首位置。
+#   3. 优先用 HTTP 明文地址，不用 HTTPS。实测 runner 访问国内家宽的非标准 TLS 端口时，
+#      在握手段即被 RST（curl 35 Recv failure，字节数 0）；同一文件的明文 HTTP 没有握手
+#      阶段，可绕开该干扰。完整性与防篡改由第 2 步 SHA-256 校验兜底，明文不影响正确性。
+#   4. 单卷 1900 MiB，低于 GitHub 单文件 2,000,000,000 字节上限。
+#   5. 临时签名链接有效期有限（夸克约 3 天），过期后需重新生成并再跑一次。
+#   6. Release 用 --latest=false，避免母盘抢占 Releases 页首位置。
 
 on:
   workflow_dispatch:
@@ -18,7 +21,7 @@ on:
         description: ISO 下载直链（支持 302 跳转；临时签名链接注意有效期）
         required: true
         type: string
-        default: 'https://alist.lbj3.top:8443/d/root/quark/SOFT%E8%87%AA%E5%8A%A8%E8%BD%AC%E5%AD%98/%E5%8E%9F%E7%89%88%E9%9B%86%E6%88%90%E6%9B%B4%E6%96%B0ISO%E9%95%9C%E5%83%8F/WinSvr2025_with_update_%E9%9B%86%E6%88%90%E6%9B%B4%E6%96%B0/Server_2025_26200.34034_2026.12%20-%20%E6%9C%80%E6%96%B0%20-%20New/26200.34034.261211-0800.ge_refresh_server_2025_x64frev_zh-cn_b3d5d6ec.iso'
+        default: 'http://router.lbj3.top:5244/d/root/123/26200.34034.261211-0800.ge_refresh_server_2025_x64frev_zh-cn_b3d5d6ec.iso'
       asset_base:
         description: 资产基名（不含 .iso），分卷将命名为 <基名>.7z.001
         required: true
