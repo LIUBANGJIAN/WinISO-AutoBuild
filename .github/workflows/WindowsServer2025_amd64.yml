@@ -7,11 +7,9 @@ on:
         description: 忽略补丁指纹，强制重建
         type: boolean
         default: false
-  # 暂不挂定时：母盘为第三方「已集成补丁」的成品，install.wim 内残留
-  # Windows\WinSxS\pending.xml，W10UI 会硬性拒绝（Start.cmd:165-174）。
-  # 待换回未集成的原版母盘、首次手动构建验证通过后再恢复 cron。
-  # schedule:
-  #   - cron: '7 */6 * * *'
+  # 与其余四平台同频（每 6 小时），分钟位错峰：0/15/30/45 已被占用，本平台取 7。
+  schedule:
+    - cron: '7 */6 * * *'
 
 jobs:
   build:
@@ -31,5 +29,6 @@ jobs:
       patch_script: script_server_26100_x64.meta4
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       # 下限只防回退到更旧的基线，不锁定具体 build：实际版本号由 DISM 实测推导。
-      # 原版母盘为 26100.2314（updated Nov 2024），故下限取 26100.1。
-      min_build: '26100.1'
+      # 首轮实测产物为 26100.34034（2026-12 补丁，run 49005026891），据此回填，
+      # 与其余四平台口径一致：低于上一版即视为补丁集成异常并失败。
+      min_build: '26100.34034'
