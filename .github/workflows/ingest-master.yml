@@ -68,8 +68,17 @@ jobs:
       EXPECT_SIZE: ${{ inputs.expect_size }}
       REL_TAG: ${{ inputs.release_tag }}
       PART_SIZE: ${{ inputs.part_size }}
+      GH_REPO: ${{ github.repository }}
 
     steps:
+      # gh 需要 git 上下文才能推断所在仓库；没有检出时 gh release 相关命令会报
+      # "fatal: not a git repository"，且会被误判成「Release 不存在」。同时所有 gh
+      # 调用仍显式带 --repo，双重保险。
+      - name: 检出代码
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
       - name: 0. 环境与磁盘检查
         shell: pwsh
         run: |
@@ -181,7 +190,7 @@ jobs:
       - name: 4. 上传到母盘 Release
         shell: pwsh
         run: |
-          gh release view $env:REL_TAG *> $null
+          gh release view $env:REL_TAG --repo $env:GH_REPO *> $null
           $viewCode = $LASTEXITCODE
           $LASTEXITCODE = 0
 
@@ -194,21 +203,34 @@ jobs:
               "- SHA-256：``$env:EXPECT_SHA``",
               "- 分卷：``$env:ASSET_BASE.7z.001`` 起，共 $env:PART_COUNT 卷（每卷 $env:PART_SIZE，存储模式未压缩）"
             ) -join "`n"
-            gh release create $env:REL_TAG --title "母盘镜像 $env:REL_TAG" --latest=false --notes $notes
+            gh release create $env:REL_TAG --repo $env:GH_REPO --target main --title "母盘镜像 $env:REL_TAG" --latest=false --notes $notes
             if ($LASTEXITCODE -ne 0) { throw '创建 Release 失败' }
             Write-Host "已创建 Release: $env:REL_TAG"
           }
 
           $files = @(Get-ChildItem -Path $env:STAGE_DIR -Filter "$env:ASSET_BASE.7z.*" |
-            Sort-Object Name | ForEach-Object { $_.FullName })
+            Sort-Object Name)
           Write-Host "上传 $($files.Count) 个分卷"
-          gh release upload $env:REL_TAG $files --clobber
-          if ($LASTEXITCODE -ne 0) { throw '分卷上传失败' }
+
+          # 逐卷上传并单独重试：单卷 1.9GB，一次中断不该让整批重来
+          $failed = @()
+          foreach ($f in $files) {
+            $ok = $false
+            for ($a = 1; $a -le 3; $a++) {
+              Write-Host "上传 $($f.Name)（第 $a 次，$($f.Length) 字节）"
+              gh release upload $env:REL_TAG $f.FullName --repo $env:GH_REPO --clobber
+              if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+              Write-Host "::warning::$($f.Name) 第 $a 次上传失败，10 秒后重试"
+              Start-Sleep -Seconds 10
+            }
+            if (-not $ok) { $failed += $f.Name }
+          }
+          if ($failed.Count -gt 0) { throw "以下分卷上传失败：$($failed -join ', ')" }
 
       - name: 5. 回读校验并为构建参数取值
         shell: pwsh
         run: |
-          $json = gh release view $env:REL_TAG --json assets | ConvertFrom-Json
+          $json = gh release view $env:REL_TAG --repo $env:GH_REPO --json assets | ConvertFrom-Json
           $remote = @{}
           foreach ($a in $json.assets) { $remote[$a.name] = [int64]$a.size }
 
